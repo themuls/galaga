@@ -285,9 +285,7 @@ function makePlayer() {
 
 // --- Bullets ---
 function firePlayerBullet() {
-  if (playerBullets.length < 1) {
-    playerBullets.push({ x: player.x, y: player.y - 18 });
-  }
+  playerBullets.push({ x: player.x, y: player.y - 18 });
 }
 
 function fireEnemyBullet(x, y) {
@@ -348,6 +346,7 @@ function initGame() {
 function startStage() {
   player = makePlayer();
   playerBullets = []; enemyBullets = []; explosions = []; scorePopups = [];
+  player.fireTimer = 0;
   formationX = 0; formationDX = 0.5 + stage * 0.05; diveCount = 0;
   allEntried = false;
   enemies = [];
@@ -425,7 +424,11 @@ function update(dt) {
   if (!player.dead) {
     if ((keys['ArrowLeft'] || keys['KeyA']) && player.x > 24) player.x -= player.speed * dt * 0.1;
     if ((keys['ArrowRight'] || keys['KeyD']) && player.x < W - 24) player.x += player.speed * dt * 0.1;
-    if (consumeKey('Space')) firePlayerBullet();
+    player.fireTimer -= dt;
+    if (keys['Space'] && player.fireTimer <= 0) {
+      firePlayerBullet();
+      player.fireTimer = 100;
+    }
     if (player.invincible > 0) player.invincible -= dt;
   } else {
     player.deathTimer -= dt;
