@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Galaga</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; }
+canvas { display: block; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="640" tabindex="0"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// --- Constants ---
+const W = 480, H = 640;
+const STATES = { TITLE: 0, PLAYING: 1, STAGE_CLEAR: 2, GAME_OVER: 3 };
+
+// --- Input ---
+const keys = {};
+const keyDown = {};
+window.addEventListener('keydown', e => {
+  if (!keys[e.code]) keyDown[e.code] = true;
+  keys[e.code] = true;
+  if (['Space','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.code)) e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+canvas.addEventListener('click', () => {
+  canvas.focus();
+  if (state === STATES.TITLE) initGame();
+  else if (state === STATES.GAME_OVER) state = STATES.TITLE;
+});
+function consumeKey(code) { const v = keyDown[code]; keyDown[code] = false; return v; }
+
+// --- Game State ---
+let state, score, hiScore = 0, lives, stage;
+let player, playerBullets, enemyBullets, enemies, explosions;
+let stageClearTimer, entryQueue, entryTimer, allEntried;
+let formationX, formationDX, diveCount;
+let lastTime = 0;
+
+// --- Formation Layout ---
+const COLS = 8, ROWS = 5;
+const CELL_W = 48, CELL_H = 40;
+const FORM_LEFT = (W - COLS * CELL_W) / 2 + CELL_W / 2;
+const FORM_TOP = 100;
+
+function formPos(col, row) {
+  return {
+    x: FORM_LEFT + col * CELL_W + formationX,
+    y: FORM_TOP + row * CELL_H
+  };
+}
+
+// Enemy types
+const TYPE = { BEE: 0, BUTTERFLY: 1, BOSS: 2 };
+const TYPE_COLOR = ['#FFD700', '#4488FF', '#FF3333'];
+const TYPE_HP = [1, 1, 2];
+const TYPE_SCORE_FORM = [50, 80, 150];
+const TYPE_SCORE_DIVE = [100, 160, 400];
+const TYPE_SIZE = [10, 12, 14];
+
+function rowType(row) {
+  if (row === 0) return TYPE.BOSS;
+  if (row <= 2) return TYPE.BUTTERFLY;
+  return TYPE.BEE;
+}
+
+// --- Bezier helpers ---
+function bezier(p0, p1, p2, p3, t) {
+  const mt = 1 - t;
+  return {
+    x: mt*mt*mt*p0.x + 3*mt*mt*t*p1.x + 3*mt*t*t*p2.x + t*t*t*p3.x,
+    y: mt*mt*mt*p0.y + 3*mt*mt*t*p1.y + 3*mt*t*t*p2.y + t*t*t*p3.y
+  };
+}
+
+// --- Enemy ---
+class Enemy {
+  constructor(col, row) {
+    this.col = col; this.row = row;
+    this.type = rowType(row);
+    this.hp = TYPE_HP[this.type];
+    this.size = TYPE_SIZE[this.type];
+    this.color = TYPE_COLOR[this.type];
+    this.alive = true;
+    this.inFormation = false;
+    // Entry path
+    this.entryT = 0;
+    this.entrySpeed = 0.012;
+    this.entryPath = null;
+    // Dive state
+    this.diving = false;
+    this.diveT = 0;
+    this.diveSpeed = 0.008;
+    this.divePath = null;
+    this.diveShot = false;
+    this.x = -100; this.y = -100;
+    // Wing flap
+    this.flapT = Math.random() * Math.PI * 2;
+  }
+
+  startEntry(path, speed) {
+    this.entryPath = path;
+    this.entrySpeed = speed;
+    this.entryT = 0;
+    const start = bezier(...path, 0);
+    this.x = start.x; this.y = start.y;
+  }
+
+  startDive(playerX) {
+    this.diving = true;
+    this.diveT = 0;
+    this.diveShot = false;
+    const fp = formPos(this.col, this.row);
+    const cx1 = fp.x + (Math.random() - 0.5) * 200;
+    const cy1 = fp.y + 150;
+    const cx2 = playerX + (Math.random() - 0.5) * 100;
+    const cy2 = H * 0.6;
+    const ex = playerX + (Math.random() - 0.5) * 60;
+    const ey = H + 30;
+    this.divePath = [
+      { x: fp.x, y: fp.y },
+      { x: cx1, y: cy1 },
+      { x: cx2, y: cy2 },
+      { x: ex, y: ey }
+    ];
+    this.diveSpeed = 0.007 + stage * 0.0003;
+    diveCount++;
+  }
+
+  update(dt) {
+    this.flapT += dt * 0.005;
+    if (!this.inFormation && !this.diving && this.entryPath) {
+      // Entry animation
+      this.entryT += this.entrySpeed * dt;
+      if (this.entryT >= 1) {
+        this.entryT = 1;
+        this.inFormation = true;
+        const fp = formPos(this.col, this.row);
+        this.x = fp.x; this.y = fp.y;
+      } else {
+        const p = bezier(...this.entryPath, this.entryT);
+        this.x = p.x; this.y = p.y;
+      }
+    } else if (this.inFormation && !this.diving) {
+      const fp = formPos(this.col, this.row);
+      this.x = fp.x; this.y = fp.y;
+    } else if (this.diving) {
+      this.diveT += this.diveSpeed * dt;
+      if (!this.diveShot && this.diveT > 0.35) {
+        this.diveShot = true;
+        fireEnemyBullet(this.x, this.y);
+        if (this.type === TYPE.BOSS && Math.random() < 0.5) {
+          setTimeout(() => fireEnemyBullet(this.x, this.y), 200);
+        }
+      }
+      if (this.diveT >= 1) {
+        // Return to formation
+        this.diving = false;
+        this.inFormation = true;
+        diveCount--;
+      } else {
+        const p = bezier(...this.divePath, this.diveT);
+        this.x = p.x; this.y = p.y;
+      }
+    }
+  }
+
+  draw() {
+    if (!this.alive) return;
+    const flap = Math.sin(this.flapT) * 0.3;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    const s = this.size;
+    const col = this.color;
+
+    if (this.type === TYPE.BEE) {
+      // Bee: yellow diamond with wings
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(0, -s); ctx.lineTo(s*0.6, 0);
+      ctx.lineTo(0, s); ctx.lineTo(-s*0.6, 0);
+      ctx.closePath(); ctx.fill();
+      // Wings
+      ctx.fillStyle = 'rgba(255,220,0,0.5)';
+      ctx.beginPath();
+      ctx.ellipse(-s*(0.8+flap), -s*0.3, s*0.7, s*0.3, -0.3, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(s*(0.8+flap), -s*0.3, s*0.7, s*0.3, 0.3, 0, Math.PI*2);
+      ctx.fill();
+    } else if (this.type === TYPE.BUTTERFLY) {
+      // Butterfly: blue rounded body
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.roundRect(-s*0.4, -s, s*0.8, s*2, 3);
+      ctx.fill();
+      ctx.fillStyle = '#88AAFF';
+      ctx.beginPath();
+      ctx.ellipse(-s*(1+flap), -s*0.2, s*0.9, s*0.5, -0.4, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(s*(1+flap), -s*0.2, s*0.9, s*0.5, 0.4, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = '#AACCFF';
+      ctx.beginPath();
+      ctx.ellipse(-s*(0.9+flap), s*0.4, s*0.6, s*0.35, -0.2, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(s*(0.9+flap), s*0.4, s*0.6, s*0.35, 0.2, 0, Math.PI*2);
+      ctx.fill();
+    } else {
+      // Boss Galaga: red insectoid
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(0, 0, s, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = '#FF8888';
+      ctx.beginPath();
+      ctx.arc(0, 0, s*0.6, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = '#FFAAAA';
+      ctx.beginPath();
+      ctx.arc(-s*0.3, -s*0.3, s*0.25, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(s*0.3, -s*0.3, s*0.25, 0, Math.PI*2);
+      ctx.fill();
+      // Claws
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-s, 0); ctx.lineTo(-s*(1.5+flap*0.5), -s*0.5);
+      ctx.moveTo(-s, 0); ctx.lineTo(-s*(1.5+flap*0.5), s*0.3);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(s, 0); ctx.lineTo(s*(1.5+flap*0.5), -s*0.5);
+      ctx.moveTo(s, 0); ctx.lineTo(s*(1.5+flap*0.5), s*0.3);
+      ctx.stroke();
+      // HP indicator
+      if (this.hp === 2) {
+        ctx.strokeStyle = '#FFFF00';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, s+3, 0, Math.PI*2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  hit() {
+    this.hp--;
+    if (this.hp <= 0) {
+      this.alive = false;
+      if (this.diving) diveCount--;
+      explosions.push({ x: this.x, y: this.y, t: 0, color: this.color, size: this.size });
+      const pts = this.diving ? TYPE_SCORE_DIVE[this.type] : TYPE_SCORE_FORM[this.type];
+      addScore(pts, this.x, this.y);
+    }
+  }
+
+  get rect() {
+    const s = this.size * 0.8;
+    return { x: this.x - s, y: this.y - s, w: s*2, h: s*2 };
+  }
+}
+
+// --- Score popups ---
+let scorePopups = [];
+function addScore(pts, x, y) {
+  score += pts;
+  if (score > hiScore) hiScore = score;
+  scorePopups.push({ x, y, pts, t: 0 });
+}
+
+// --- Player ---
+function makePlayer() {
+  return { x: W/2, y: H - 60, speed: 3.5, invincible: 0, dead: false, deathTimer: 0 };
+}
+
+// --- Bullets ---
+function firePlayerBullet() {
+  if (playerBullets.length < 1) {
+    playerBullets.push({ x: player.x, y: player.y - 18 });
+  }
+}
+
+function fireEnemyBullet(x, y) {
+  const ang = Math.atan2(player.y - y, player.x - x);
+  const spd = 3.5 + stage * 0.15;
+  enemyBullets.push({ x, y, vx: Math.cos(ang)*spd, vy: Math.sin(ang)*spd });
+}
+
+// --- Entry queue builder ---
+function buildEntryQueue(speedMult) {
+  const queue = [];
+  const spd = 0.014 * speedMult;
+  // Group enemies into waves: bees rows 3-4, butterflies rows 1-2, bosses row 0
+  const groups = [
+    [3,4], [1,2], [0]
+  ];
+  for (const rows of groups) {
+    // Left side group then right side
+    const leftCols = [0,1,2,3];
+    const rightCols = [7,6,5,4];
+    for (const cols of [leftCols, rightCols]) {
+      const batch = [];
+      for (const row of rows) {
+        for (const col of cols) {
+          const e = enemies.find(en => en.col === col && en.row === row);
+          if (e) batch.push({ enemy: e, col, row });
+        }
+      }
+      if (batch.length) {
+        queue.push({ batch, spd, side: cols === leftCols ? 'left' : 'right' });
+      }
+    }
+  }
+  return queue;
+}
+
+function buildEntryPath(col, row, side, spd) {
+  const fp = formPos(col, row);
+  let p0, p1, p2;
+  if (side === 'left') {
+    p0 = { x: -30, y: 80 + row * 20 };
+    p1 = { x: 80, y: -30 };
+    p2 = { x: fp.x + 60, y: fp.y - 80 };
+  } else {
+    p0 = { x: W + 30, y: 80 + row * 20 };
+    p1 = { x: W - 80, y: -30 };
+    p2 = { x: fp.x - 60, y: fp.y - 80 };
+  }
+  return [p0, p1, p2, fp];
+}
+
+// --- Init ---
+function initGame() {
+  score = 0; lives = 3; stage = 1;
+  startStage();
+}
+
+function startStage() {
+  player = makePlayer();
+  playerBullets = []; enemyBullets = []; explosions = []; scorePopups = [];
+  formationX = 0; formationDX = 0.5 + stage * 0.05; diveCount = 0;
+  allEntried = false;
+  enemies = [];
+  for (let row = 0; row < ROWS; row++)
+    for (let col = 0; col < COLS; col++)
+      enemies.push(new Enemy(col, row));
+
+  const speedMult = 1 + (stage - 1) * 0.12;
+  entryQueue = buildEntryQueue(speedMult);
+  entryTimer = 0;
+  state = STATES.PLAYING;
+}
+
+// --- Update ---
+let formOscDir = 1;
+let formOscX = 0;
+const FORM_OSC_MAX = 40;
+
+function update(dt) {
+  if (state === STATES.TITLE) {
+    if (consumeKey('Enter') || consumeKey('Space')) { initGame(); }
+    return;
+  }
+  if (state === STATES.GAME_OVER) {
+    if (consumeKey('Enter') || consumeKey('Space')) { state = STATES.TITLE; }
+    return;
+  }
+  if (state === STATES.STAGE_CLEAR) {
+    stageClearTimer -= dt;
+    if (stageClearTimer <= 0) { stage++; startStage(); }
+    return;
+  }
+
+  // --- Entry queue ---
+  if (entryQueue.length > 0) {
+    entryTimer -= dt;
+    if (entryTimer <= 0) {
+      const group = entryQueue.shift();
+      for (const { enemy, col, row } of group.batch) {
+        const path = buildEntryPath(col, row, group.side, group.spd);
+        enemy.startEntry(path, group.spd);
+      }
+      entryTimer = 400;
+    }
+  }
+
+  const inFormationCount = enemies.filter(e => e.alive && e.inFormation && !e.diving).length;
+  const aliveCount = enemies.filter(e => e.alive).length;
+  allEntried = entryQueue.length === 0 && enemies.every(e => !e.alive || e.inFormation || e.diving);
+
+  // --- Formation oscillation ---
+  if (allEntried) {
+    formOscX += formationDX * formOscDir * dt * 0.05;
+    if (Math.abs(formOscX) > FORM_OSC_MAX) formOscDir *= -1;
+    formationX = formOscX;
+  }
+
+  // --- Dive AI ---
+  const maxDive = Math.min(3, 1 + Math.floor(stage / 2));
+  if (allEntried && diveCount < maxDive && inFormationCount > 3 && Math.random() < 0.0015 * dt) {
+    const candidates = enemies.filter(e => e.alive && e.inFormation && !e.diving);
+    if (candidates.length > 0) {
+      const e = candidates[Math.floor(Math.random() * candidates.length)];
+      e.inFormation = false;
+      e.startDive(player.x);
+    }
+  }
+
+  // --- Update enemies ---
+  for (const e of enemies) {
+    if (e.alive) e.update(dt);
+  }
+
+  // --- Player movement ---
+  if (!player.dead) {
+    if ((keys['ArrowLeft'] || keys['KeyA']) && player.x > 24) player.x -= player.speed * dt * 0.1;
+    if ((keys['ArrowRight'] || keys['KeyD']) && player.x < W - 24) player.x += player.speed * dt * 0.1;
+    if (consumeKey('Space')) firePlayerBullet();
+    if (player.invincible > 0) player.invincible -= dt;
+  } else {
+    player.deathTimer -= dt;
+    if (player.deathTimer <= 0) {
+      if (lives > 0) {
+        player = makePlayer();
+        player.invincible = 3000;
+      } else {
+        state = STATES.GAME_OVER;
+        if (score > hiScore) hiScore = score;
+        return;
+      }
+    }
+  }
+
+  // --- Player bullets ---
+  const bulletSpd = 8;
+  for (const b of playerBullets) b.y -= bulletSpd;
+  // Enemy bullets
+  for (const b of enemyBullets) { b.x += b.vx; b.y += b.vy; }
+
+  // --- Collisions: player bullets vs enemies ---
+  for (let bi = playerBullets.length - 1; bi >= 0; bi--) {
+    const b = playerBullets[bi];
+    if (b.y < -10) { playerBullets.splice(bi, 1); continue; }
+    let hit = false;
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const r = e.rect;
+      if (b.x >= r.x && b.x <= r.x+r.w && b.y >= r.y && b.y <= r.y+r.h) {
+        e.hit();
+        playerBullets.splice(bi, 1);
+        hit = true;
+        break;
+      }
+    }
+  }
+
+  // --- Collisions: enemy bullets vs player ---
+  if (!player.dead && player.invincible <= 0) {
+    for (let bi = enemyBullets.length - 1; bi >= 0; bi--) {
+      const b = enemyBullets[bi];
+      if (Math.abs(b.x - player.x) < 14 && Math.abs(b.y - player.y) < 14) {
+        enemyBullets.splice(bi, 1);
+        killPlayer();
+        break;
+      }
+    }
+    // Enemy body collision (diving)
+    for (const e of enemies) {
+      if (!e.alive || !e.diving) continue;
+      if (Math.abs(e.x - player.x) < e.size + 10 && Math.abs(e.y - player.y) < e.size + 10) {
+        e.hit();
+        killPlayer();
+        break;
+      }
+    }
+  }
+
+  // Remove off-screen bullets
+  for (let i = enemyBullets.length-1; i>=0; i--)
+    if (enemyBullets[i].y > H+20 || enemyBullets[i].y < -20) enemyBullets.splice(i,1);
+
+  // --- Explosions ---
+  for (const ex of explosions) ex.t += dt;
+  for (let i = explosions.length-1; i>=0; i--)
+    if (explosions[i].t > 500) explosions.splice(i,1);
+
+  // --- Score popups ---
+  for (const p of scorePopups) p.t += dt;
+  for (let i = scorePopups.length-1; i>=0; i--)
+    if (scorePopups[i].t > 1200) scorePopups.splice(i,1);
+
+  // --- Stage clear? ---
+  if (aliveCount === 0 && allEntried) {
+    state = STATES.STAGE_CLEAR;
+    stageClearTimer = 2500;
+  }
+}
+
+function killPlayer() {
+  explosions.push({ x: player.x, y: player.y, t: 0, color: '#FF8800', size: 20 });
+  lives--;
+  player.dead = true;
+  player.deathTimer = 1500;
+}
+
+// --- Draw ---
+function drawStars() {
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  // Static stars seeded by position
+  for (let i = 0; i < 80; i++) {
+    const sx = ((i * 137 + 23) % W);
+    const sy = ((i * 97 + 61) % H);
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+}
+
+function drawPlayer() {
+  if (player.dead) return;
+  if (player.invincible > 0 && Math.floor(player.invincible / 100) % 2 === 0) return;
+  ctx.save();
+  ctx.translate(player.x, player.y);
+  ctx.fillStyle = '#00CCFF';
+  ctx.beginPath();
+  ctx.moveTo(0, -18); ctx.lineTo(12, 10); ctx.lineTo(6, 6);
+  ctx.lineTo(0, 8); ctx.lineTo(-6, 6); ctx.lineTo(-12, 10);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#88EEFF';
+  ctx.beginPath();
+  ctx.moveTo(0, -14); ctx.lineTo(5, 4); ctx.lineTo(0, 2); ctx.lineTo(-5, 4);
+  ctx.closePath(); ctx.fill();
+  // Engine glow
+  ctx.fillStyle = '#FF6600';
+  ctx.beginPath();
+  ctx.moveTo(-4, 8); ctx.lineTo(4, 8); ctx.lineTo(2, 14 + Math.random()*4); ctx.lineTo(-2, 14 + Math.random()*4);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = '#FFF';
+  ctx.font = 'bold 16px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(`SCORE  ${score}`, 10, 24);
+  ctx.textAlign = 'center';
+  ctx.fillText(`HI-SCORE  ${hiScore}`, W/2, 24);
+  ctx.textAlign = 'right';
+  ctx.fillText(`STAGE  ${stage}`, W-10, 24);
+
+  // Lives
+  for (let i = 0; i < lives; i++) {
+    const lx = 16 + i * 24;
+    const ly = H - 18;
+    ctx.save(); ctx.translate(lx, ly);
+    ctx.fillStyle = '#00CCFF';
+    ctx.beginPath();
+    ctx.moveTo(0,-8); ctx.lineTo(6,4); ctx.lineTo(-6,4); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawExplosions() {
+  for (const ex of explosions) {
+    const prog = ex.t / 500;
+    const r = ex.size * (1 + prog * 2);
+    const alpha = 1 - prog;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const grad = ctx.createRadialGradient(ex.x, ex.y, 0, ex.x, ex.y, r);
+    grad.addColorStop(0, '#FFFFFF');
+    grad.addColorStop(0.3, ex.color);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(ex.x, ex.y, r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawScorePopups() {
+  for (const p of scorePopups) {
+    const alpha = 1 - p.t / 1200;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 13px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(p.pts, p.x, p.y - p.t * 0.04);
+    ctx.restore();
+  }
+}
+
+function draw() {
+  ctx.fillStyle = '#000010';
+  ctx.fillRect(0, 0, W, H);
+  drawStars();
+
+  if (state === STATES.TITLE) {
+    ctx.fillStyle = '#FFD700';
+    ctx.font = 'bold 52px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('GALAGA', W/2, 200);
+    ctx.fillStyle = '#FF4444';
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText('— CLONE —', W/2, 240);
+    ctx.fillStyle = '#FFF';
+    ctx.font = '16px monospace';
+    ctx.fillText('ARROW KEYS / A D  to move', W/2, 340);
+    ctx.fillText('SPACE  to fire', W/2, 370);
+    ctx.fillStyle = Math.sin(Date.now()*0.003) > 0 ? '#FFD700' : '#FFA500';
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText('CLICK  or  PRESS ENTER', W/2, 440);
+    ctx.fillStyle = '#888';
+    ctx.font = '14px monospace';
+    ctx.fillText(`HI-SCORE  ${hiScore}`, W/2, 500);
+    return;
+  }
+
+  if (state === STATES.GAME_OVER) {
+    ctx.fillStyle = '#FF3333';
+    ctx.font = 'bold 48px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', W/2, 260);
+    ctx.fillStyle = '#FFF';
+    ctx.font = '20px monospace';
+    ctx.fillText(`SCORE  ${score}`, W/2, 320);
+    ctx.fillText(`HI-SCORE  ${hiScore}`, W/2, 350);
+    ctx.fillStyle = Math.sin(Date.now()*0.003) > 0 ? '#FFD700' : '#FFA500';
+    ctx.font = 'bold 16px monospace';
+    ctx.fillText('PRESS ENTER to continue', W/2, 420);
+    return;
+  }
+
+  if (state === STATES.STAGE_CLEAR) {
+    for (const e of enemies) e.draw();
+    drawPlayer();
+    drawHUD();
+    ctx.fillStyle = '#88FF88';
+    ctx.font = 'bold 32px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`STAGE ${stage} CLEAR`, W/2, H/2);
+    return;
+  }
+
+  // Playing
+  for (const e of enemies) e.draw();
+
+  // Player bullets
+  for (const b of playerBullets) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(b.x - 2, b.y - 8, 4, 14);
+    ctx.fillStyle = '#AAFFFF';
+    ctx.fillRect(b.x - 1, b.y - 6, 2, 10);
+  }
+
+  // Enemy bullets
+  for (const b of enemyBullets) {
+    ctx.fillStyle = '#FFFF44';
+    ctx.fillRect(b.x - 2, b.y - 4, 4, 8);
+  }
+
+  drawPlayer();
+  drawExplosions();
+  drawScorePopups();
+  drawHUD();
+
+  // Entry in progress indicator
+  if (!allEntried) {
+    ctx.fillStyle = 'rgba(255,255,255,0.3)';
+    ctx.font = '12px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('— INCOMING —', W/2, H - 10);
+  }
+}
+
+// --- Main loop ---
+function loop(ts) {
+  const dt = Math.min(ts - lastTime, 50);
+  lastTime = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+state = STATES.TITLE;
+canvas.focus();
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
